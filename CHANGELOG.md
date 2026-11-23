@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.4
+
+- Faster on large builds: with a wide drone range, every search for something to build walked every building, tree and stone of the planet, and fast drones search many times a second. The frame rate dropped until the build was done. The searches now look only where something is waiting to be built.
+- The check that hands stuck targets to bases that can launch now runs twice a second instead of every tick.
+
 ## 1.0.3
 
 - Fixed: drones sometimes left work unfinished until the player came close. A battlefield analysis base with no idle drones or no energy to launch kept building and repair targets for itself, and the mecha waited behind them. Such targets now go to whoever can launch.

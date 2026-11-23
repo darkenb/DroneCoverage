@@ -10,13 +10,13 @@ using BepInEx.Logging;
 using HarmonyLib;
 using UnityEngine;
 
-[assembly: AssemblyVersion("1.0.3.0")]
-[assembly: AssemblyFileVersion("1.0.3.0")]
-[assembly: AssemblyInformationalVersion("1.0.3")]
+[assembly: AssemblyVersion("1.0.4.0")]
+[assembly: AssemblyFileVersion("1.0.4.0")]
+[assembly: AssemblyInformationalVersion("1.0.4")]
 
 namespace DroneCoverage
 {
-    [BepInPlugin(Guid, "BUG_DroneCoverage", "1.0.3")]
+    [BepInPlugin(Guid, "BUG_DroneCoverage", "1.0.4")]
     public class Plugin : BaseUnityPlugin
     {
         public const string Guid = "bug.dsp.dronecoverage";
@@ -258,6 +258,22 @@ namespace DroneCoverage
         [HarmonyPatch(typeof(ConstructionModuleComponent), "PlaceItems")]
         static void SearchLeave() => searching--;
 
+        // The build search and item placement only look for prebuilds. Walking every bucket walks every building, tree and
+        // stone of the planet, and with fast drones the search repeats many times a second: on a large build that cost most
+        // of the frame rate. For them only the buckets that hold a prebuild are walked.
+        [ThreadStatic] static PlanetFactory prebuildSearch;
+        [ThreadStatic] static bool[] bucketTaken;
+
+        [HarmonyPrefix]
+        [HarmonyPatch(typeof(ConstructionModuleComponent), nameof(ConstructionModuleComponent.SearchBuildTargets))]
+        [HarmonyPatch(typeof(ConstructionModuleComponent), "PlaceItems")]
+        static void PrebuildSearchEnter(PlanetFactory factory) => prebuildSearch = factory;
+
+        [HarmonyFinalizer]
+        [HarmonyPatch(typeof(ConstructionModuleComponent), nameof(ConstructionModuleComponent.SearchBuildTargets))]
+        [HarmonyPatch(typeof(ConstructionModuleComponent), "PlaceItems")]
+        static void PrebuildSearchLeave() => prebuildSearch = null;
+
         [HarmonyPrefix, HarmonyPatch(typeof(HashSystem), nameof(HashSystem.GetBucketIdxesInArea), typeof(Vector3), typeof(float))]
         static bool AllBuckets(HashSystem __instance, Vector3 center, float areaRadius)
         {
@@ -266,9 +282,33 @@ namespace DroneCoverage
             int n = HashSystem.bucketCount;
             var active = __instance.activeBuckets;
             if (active == null || active.Length < n) return true;
-            for (int i = 0; i < n; i++) active[i] = i;
-            __instance.activeBucketsCount = n;
+            var factory = prebuildSearch;
+            if (factory != null && factory.hashSystemStatic == __instance && factory.prebuildPool != null)
+                __instance.activeBucketsCount = PrebuildBuckets(factory.prebuildPool, factory.prebuildCursor, n, active);
+            else
+            {
+                for (int i = 0; i < n; i++) active[i] = i;
+                __instance.activeBucketsCount = n;
+            }
             return false;
+        }
+
+        /// <summary>Each bucket that holds a live prebuild, once (the bucket is the top bits of its hash address)</summary>
+        public static int PrebuildBuckets(PrebuildData[] pool, int cursor, int bucketCount, int[] active)
+        {
+            var taken = bucketTaken;
+            if (taken == null || taken.Length < bucketCount) bucketTaken = taken = new bool[bucketCount];
+            int count = 0;
+            for (int i = 1; i < cursor && i < pool.Length; i++)
+            {
+                if (pool[i].id != i) continue;
+                int b = pool[i].hashAddress >> 22;
+                if (b < 0 || b >= bucketCount || taken[b]) continue;
+                taken[b] = true;
+                active[count++] = b;
+            }
+            for (int k = 0; k < count; k++) taken[active[k]] = false;
+            return count;
         }
 
         // Same cell lookup as the game; the 32 cells are sorted by distance, so if the last is still in range more may be.
@@ -315,6 +355,8 @@ namespace DroneCoverage
         {
             var factory = __instance.factory;
             if (factory == null) return;
+            // Walks every prebuild and building of the planet: twice a second is enough for a hold that otherwise lasts minutes.
+            if ((GameMain.gameTick + factory.index) % 30 != 0) return;
             if (factory.prebuildCount > 0)
             {
                 var pool = factory.prebuildPool;
