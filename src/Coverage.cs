@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Reflection;
+using System.Reflection.Emit;
 using System.Runtime.CompilerServices;
 using System.IO;
 using BepInEx;
@@ -9,13 +10,13 @@ using BepInEx.Logging;
 using HarmonyLib;
 using UnityEngine;
 
-[assembly: AssemblyVersion("1.0.2.0")]
-[assembly: AssemblyFileVersion("1.0.2.0")]
-[assembly: AssemblyInformationalVersion("1.0.2")]
+[assembly: AssemblyVersion("1.0.3.0")]
+[assembly: AssemblyFileVersion("1.0.3.0")]
+[assembly: AssemblyInformationalVersion("1.0.3")]
 
 namespace DroneCoverage
 {
-    [BepInPlugin(Guid, "BUG_DroneCoverage", "1.0.2")]
+    [BepInPlugin(Guid, "BUG_DroneCoverage", "1.0.3")]
     public class Plugin : BaseUnityPlugin
     {
         public const string Guid = "bug.dsp.dronecoverage";
@@ -29,6 +30,9 @@ namespace DroneCoverage
             Coverage.Log = Logger;
             reset = Config.Bind("Reset", "ResetResearch", false,
                 "Set to true to reset the Drone Coverage upgrades of the running (or next loaded) game to stage 0, so they can be researched again. Spent cubes are not refunded. Turns itself back off.");
+            Coverage.MechaEnergy = Config.Bind("Energy", "MechaDroneEnergy", 1f, new ConfigDescription(
+                "How much of the game's energy cost the mecha's drones pay for flying and repairing: 1 = the game's own cost, 0.5 = half, 0 = free. Battlefield analysis bases are not affected.",
+                new AcceptableValueRange<float>(0f, 1f)));
             cfgTime = CfgTime();
             new Harmony(Guid).PatchAll(typeof(Coverage));
         }
@@ -276,6 +280,111 @@ namespace DroneCoverage
             int z = Mathf.Clamp((int)((center.z + 270f) / size), 0, 99);
             int cell = (z * 10000 + y * 100 + x) << 5;
             return HashSystem.bucketMap[cell + 31].dist <= areaRadius;
+        }
+
+        // ---- Targets held by bases that cannot launch ----
+        // The game gives each prebuild / repair target to the module that values it most (a base gets 1.2x) and keeps it
+        // there until that module launches a drone. A base without idle drones or launch energy holds it indefinitely,
+        // and since the mecha only ever offers its nearest target, all mecha work stops behind it until the player walks
+        // close enough to outbid the base. Planet-wide bases make that happen anywhere, so such holds are released.
+
+        static bool BaseHasLaunchEnergy(ConstructionModuleComponent m, PlanetFactory factory)
+        {
+            var bases = factory.defenseSystem?.battleBases?.buffer;
+            if (bases == null || m.battleBaseId <= 0 || m.battleBaseId >= bases.Length) return false;
+            var b = bases[m.battleBaseId];
+            return b != null && b.id == m.battleBaseId && b.energy >= Configs.freeMode.droneEjectEnergy;
+        }
+
+        public static bool CanLaunch(ConstructionSystem cs, int moduleId, bool build)
+        {
+            var buffer = cs.constructionModules?.buffer;
+            if (buffer == null || moduleId <= 0 || moduleId >= buffer.Length) return false;
+            var m = buffer[moduleId];
+            return m != null && m.id == moduleId && m.droneEnabled && (build ? m.droneConstructEnabled : m.droneRepairEnabled)
+                && m.droneIdleCount > 0 && BaseHasLaunchEnergy(m, cs.factory);
+        }
+
+        // A base that could not launch would only take the target back right after it was released.
+        [HarmonyPrefix, HarmonyPatch(typeof(ConstructionModuleComponent), "PreLaunchDrone")]
+        static bool BaseOffersOnlyWhenItCanLaunch(ConstructionModuleComponent __instance, PlanetFactory factory) =>
+            __instance.entityId <= 0 || BaseHasLaunchEnergy(__instance, factory);
+
+        [HarmonyPrefix, HarmonyPatch(typeof(ConstructionSystem), "DetermineLaunch")]
+        static void ReleaseStuckTargets(ConstructionSystem __instance)
+        {
+            var factory = __instance.factory;
+            if (factory == null) return;
+            if (factory.prebuildCount > 0)
+            {
+                var pool = factory.prebuildPool;
+                for (int i = 1; i < factory.prebuildCursor; i++)
+                {
+                    ref PrebuildData p = ref pool[i];
+                    if (p.id != i || p.builderModuleId <= 0 || p.builderLaunched || p.itemRequired != 0) continue;
+                    if (CanLaunch(__instance, p.builderModuleId, true)) continue;
+                    p.builderModuleId = 0;
+                    p.builderValue = 0f;
+                }
+            }
+            var stats = __instance.constructStats;
+            if (stats?.buffer == null) return;
+            for (int k = 1; k < stats.cursor; k++)
+            {
+                ref ConstructStat s = ref stats.buffer[k];
+                if (s.id != k || s.repairerModuleId <= 0 || CanLaunch(__instance, s.repairerModuleId, false)) continue;
+                s.repairerModuleId = 0;
+                s.repairerValue = 0f;
+            }
+        }
+
+        // ---- Mecha repair drones ----
+        // The game calls a mecha repair drone back once it is 120 m from the mecha; with a wider range the drones would
+        // fly out, turn back at 120 m and launch again, burning energy without repairing. The limit follows the range.
+
+        public static bool RepairReachPatched;
+
+        public static float RepairReach2(ConstructionSystem cs)
+        {
+            float r = cs?.player?.mecha?.buildArea ?? 0f;
+            return Math.Max(14400f, r * r);
+        }
+
+        [HarmonyTranspiler, HarmonyPatch(typeof(ConstructionSystem), "UpdateDrones")]
+        static IEnumerable<CodeInstruction> MechaRepairReach(IEnumerable<CodeInstruction> instructions)
+        {
+            var code = new List<CodeInstruction>(instructions);
+            int at = -1, found = 0;
+            for (int i = 0; i < code.Count; i++)
+                if (code[i].opcode == OpCodes.Ldc_R4 && code[i].operand is float v && v == 14400f) { at = i; found++; }
+            if (found != 1)
+            {
+                Log?.LogWarning("Mecha repair drones keep the game's 120 m limit: the game's drone code changed");
+                return code;
+            }
+            var old = code[at];
+            code[at] = new CodeInstruction(OpCodes.Ldarg_0).MoveLabelsFrom(old);
+            code.Insert(at + 1, new CodeInstruction(OpCodes.Call, AccessTools.Method(typeof(Coverage), nameof(RepairReach2))));
+            RepairReachPatched = true;
+            return code;
+        }
+
+        // ---- Mecha drone energy ----
+
+        internal static ConfigEntry<float> MechaEnergy;
+
+        public static double EnergyScale => MechaEnergy == null ? 1.0 : Mathf.Clamp01(MechaEnergy.Value);
+
+        [HarmonyPrefix]
+        [HarmonyPatch(typeof(DroneComponent), nameof(DroneComponent.InternalUpdate),
+            new[] { typeof(CraftData), typeof(PlanetFactory), typeof(Vector3), typeof(float), typeof(float), typeof(double), typeof(double), typeof(double), typeof(double), typeof(float) },
+            new[] { ArgumentType.Ref, ArgumentType.Normal, ArgumentType.Ref, ArgumentType.Normal, ArgumentType.Normal, ArgumentType.Ref, ArgumentType.Ref, ArgumentType.Normal, ArgumentType.Normal, ArgumentType.Out })]
+        static void MechaDroneEnergy(ref double flyEnergyRate, ref double repairEnergyCost)
+        {
+            double s = EnergyScale;
+            if (s == 1.0) return;
+            flyEnergyRate *= s;
+            repairEnergyCost *= s;
         }
 
         // ---- Upgrade techs ----
