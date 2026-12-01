@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.5
+
+- Fixed construction drones not reaching across gas giants and very large planets (such as GalacticScale gas giants when placing orbital collectors):
+  - Gas giants now receive an extra-high coverage range: stages 1-9 scale with the gas giant's radius (at least 4x), and stage 10 uses at least 50,000 m (or `4 * realRadius + 2000 m` for even larger modded gas giants), updating immediately when arriving at or leaving a planet while still saving the original base range.
+  - Fixed `ConstructionModuleComponent.GetBuildValue` underflowing to `0` past ~3.2 km (`Pow(0.99999, dist^2)`), which stopped `PreLaunchDrone` from launching drones to distant orbital collectors.
+  - Extended the mecha construction drone recall distance in `ConstructionSystem.UpdateDrones` (previously hardcoded to 10,000 m) to follow `mecha.buildArea`.
+  - `HashSystem` bucket lookups now always walk active prebuild/object buckets when the search center lies outside the vanilla `[-270, 270]` hash box (gas giants and large modded planets).
+
 ## 1.0.4
 
 - Faster on large builds: with a wide drone range, every search for something to build walked every building, tree and stone of the planet, and fast drones search many times a second. The frame rate dropped until the build was done. The searches now look only where something is waiting to be built.

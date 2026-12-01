@@ -10,17 +10,18 @@ using BepInEx.Logging;
 using HarmonyLib;
 using UnityEngine;
 
-[assembly: AssemblyVersion("1.0.4.0")]
-[assembly: AssemblyFileVersion("1.0.4.0")]
-[assembly: AssemblyInformationalVersion("1.0.4")]
+[assembly: AssemblyVersion("1.0.5.0")]
+[assembly: AssemblyFileVersion("1.0.5.0")]
+[assembly: AssemblyInformationalVersion("1.0.5")]
 
 namespace DroneCoverage
 {
-    [BepInPlugin(Guid, "BUG_DroneCoverage", "1.0.4")]
+    [BepInPlugin(Guid, "BUG_DroneCoverage", "1.0.5")]
     public class Plugin : BaseUnityPlugin
     {
         public const string Guid = "bug.dsp.dronecoverage";
         static GameData appliedFor;
+        static int appliedPlanetId;
         static int frame;
         ConfigEntry<bool> reset;
         DateTime cfgTime;
@@ -46,7 +47,9 @@ namespace DroneCoverage
         {
             if (!GameMain.isRunning || GameMain.data == null) return;
             // Every second also catches other mods (Multifunction's build area field) and newly built battle bases.
-            if (!Coverage.Dirty && appliedFor == GameMain.data && ++frame % 60 != 0) return;
+            // Planet changes apply at once so gas giant coverage updates on arrival and departure.
+            int planetId = GameMain.localPlanet?.id ?? 0;
+            if (!Coverage.Dirty && appliedFor == GameMain.data && appliedPlanetId == planetId && ++frame % 60 != 0) return;
             var t = CfgTime();
             if (t != cfgTime)  // edited in the mod manager while the game runs
             {
@@ -61,6 +64,7 @@ namespace DroneCoverage
             }
             Coverage.Dirty = false;
             appliedFor = GameMain.data;
+            appliedPlanetId = planetId;
             Coverage.Apply();
         }
     }
@@ -72,7 +76,7 @@ namespace DroneCoverage
     public static class Coverage
     {
         public const int MaxStage = 10, Base = 9350;  // tech ids Base+1.. (DeliveryItemChain uses 9311-9336)
-        public const float Step = 0.25f, PlanetWide = 10000f;  // stage 9 = x3.25; 10000 m is past any planet's diameter
+        public const float Step = 0.25f, PlanetWide = 10000f, GasPlanetWide = 50000f;  // stage 9 = x3.25; gas giants get an extra-high planet-wide limit
 
         const string Name = "Drone Coverage";
         const string Desc = "Widens the area the construction and repair drones of the mecha and of battlefield analysis bases cover, by 25% of the original range per stage. Stage 10 lets them work across the whole planet.";
@@ -84,10 +88,21 @@ namespace DroneCoverage
         public static TechProto[] Tiers;  // null until the tech table is built
         public static volatile bool Dirty;  // labs unlock on worker threads; ranges are applied on the main thread
 
-        public static float Range(float baseRange, int stage)
+        public static float Range(float baseRange, int stage) => Range(baseRange, stage, null);
+
+        public static float Range(float baseRange, int stage, PlanetData planet)
         {
             if (baseRange <= 0f || stage <= 0) return baseRange;
-            return Math.Max(baseRange, stage >= MaxStage ? PlanetWide : baseRange * (1f + Step * stage));
+            bool isGas = planet != null && planet.type == EPlanetType.Gas;
+            float radius = planet != null ? planet.realRadius : 0f;
+            if (stage >= MaxStage)
+            {
+                float wide = Math.Max(isGas ? GasPlanetWide : PlanetWide, radius * 4f + 2000f);
+                return Math.Max(baseRange, wide);
+            }
+            float range = baseRange * (1f + Step * stage);
+            if (isGas) range *= Math.Max(4f, radius / 200f);
+            return Math.Max(baseRange, range);
         }
 
         // Blue cubes first, one more cube kind every two stages, all six on the last stage (as DeliveryItemChain).
@@ -131,11 +146,13 @@ namespace DroneCoverage
         public class Scaled { public float Base = -1f, Set = -1f; }
         static readonly ConditionalWeakTable<object, Scaled> scaled = new ConditionalWeakTable<object, Scaled>();
 
-        public static float Raise(object owner, float current, int stage)
+        public static float Raise(object owner, float current, int stage) => Raise(owner, current, stage, null);
+
+        public static float Raise(object owner, float current, int stage, PlanetData planet)
         {
             var s = scaled.GetOrCreateValue(owner);
             if (s.Set < 0f || current != s.Set) s.Base = current;  // first sight, or changed outside this mod
-            s.Set = Range(s.Base, stage);
+            s.Set = Range(s.Base, stage, planet);
             return s.Set;
         }
 
@@ -171,7 +188,8 @@ namespace DroneCoverage
             var mecha = player?.mecha;
             if (mecha != null)
             {
-                float want = Raise(mecha, mecha.buildArea, stage);
+                PlanetData localPlanet = player.planetData ?? player.factory?.planet;
+                float want = Raise(mecha, mecha.buildArea, stage, localPlanet);
                 if (want != mecha.buildArea)
                 {
                     mecha.buildArea = want;
@@ -186,14 +204,15 @@ namespace DroneCoverage
             if (data?.factories == null) return;
             for (int f = 0; f < data.factoryCount; f++)
             {
-                var cs = data.factories[f]?.constructionSystem;
+                var factory = data.factories[f];
+                var cs = factory?.constructionSystem;
                 var pool = cs?.constructionModules;
                 if (pool?.buffer == null) continue;
                 for (int i = 1; i < pool.cursor; i++)
                 {
                     var m = pool.buffer[i];
                     if (m == null || m.id != i || m.entityId <= 0) continue;
-                    float want = Raise(m, m.baseBuildRange, stage);
+                    float want = Raise(m, m.baseBuildRange, stage, factory.planet);
                     if (want == m.baseBuildRange) continue;
                     m.baseBuildRange = want;
                     m.prebuildDistribution = null;
@@ -312,8 +331,11 @@ namespace DroneCoverage
         }
 
         // Same cell lookup as the game; the 32 cells are sorted by distance, so if the last is still in range more may be.
+        // HashSystem.bucketMap only covers [-270, 270]^3 (vanilla rocky R = 200 m): on gas giants and large planets,
+        // coordinates clamp to the box face so cell.dist is invalid and all active prebuild/object buckets must be walked.
         public static bool NeedsAll(Vector3 center, float areaRadius)
         {
+            if (Math.Abs(center.x) > 260f || Math.Abs(center.y) > 260f || Math.Abs(center.z) > 260f) return true;
             float size = HashSystem.cellSize;
             int x = Mathf.Clamp((int)((center.x + 270f) / size), 0, 99);
             int y = Mathf.Clamp((int)((center.y + 270f) / size), 0, 99);
@@ -380,11 +402,14 @@ namespace DroneCoverage
             }
         }
 
-        // ---- Mecha repair drones ----
-        // The game calls a mecha repair drone back once it is 120 m from the mecha; with a wider range the drones would
-        // fly out, turn back at 120 m and launch again, burning energy without repairing. The limit follows the range.
+        // ---- Mecha drone recall limits and long-range build value ----
+        // The game calls a mecha repair drone back at 120 m (14400) and a construction drone back at 10000 m (100000000);
+        // on large gas giants both limits fall short of the planet diameter. Both now follow mecha.buildArea.
+        // In addition, GetBuildValue uses Pow(0.99999f, dist^2), which underflows to 0f past ~3224 m and makes
+        // PreLaunchDrone abort before launching any drone across large gas giants.
 
         public static bool RepairReachPatched;
+        public static bool BuildReachPatched;
 
         public static float RepairReach2(ConstructionSystem cs)
         {
@@ -392,22 +417,46 @@ namespace DroneCoverage
             return Math.Max(14400f, r * r);
         }
 
+        public static float BuildReach2(ConstructionSystem cs)
+        {
+            float r = cs?.player?.mecha?.buildArea ?? 0f;
+            return Math.Max(100000000f, r * r);
+        }
+
+        public static float PositiveBuildValue(float value) => value > 0f ? value : 1e-30f;
+
+        [HarmonyPostfix, HarmonyPatch(typeof(ConstructionModuleComponent), nameof(ConstructionModuleComponent.GetBuildValue))]
+        static void BuildValueFloor(ref float __result) => __result = PositiveBuildValue(__result);
+
         [HarmonyTranspiler, HarmonyPatch(typeof(ConstructionSystem), "UpdateDrones")]
         static IEnumerable<CodeInstruction> MechaRepairReach(IEnumerable<CodeInstruction> instructions)
         {
             var code = new List<CodeInstruction>(instructions);
-            int at = -1, found = 0;
+            int repairAt = -1, repairFound = 0;
+            int buildAt = -1, buildFound = 0;
             for (int i = 0; i < code.Count; i++)
-                if (code[i].opcode == OpCodes.Ldc_R4 && code[i].operand is float v && v == 14400f) { at = i; found++; }
-            if (found != 1)
             {
-                Log?.LogWarning("Mecha repair drones keep the game's 120 m limit: the game's drone code changed");
-                return code;
+                if (code[i].opcode == OpCodes.Ldc_R4 && code[i].operand is float v)
+                {
+                    if (v == 14400f) { repairAt = i; repairFound++; }
+                    else if (v == 100000000f) { buildAt = i; buildFound++; }
+                }
             }
-            var old = code[at];
-            code[at] = new CodeInstruction(OpCodes.Ldarg_0).MoveLabelsFrom(old);
-            code.Insert(at + 1, new CodeInstruction(OpCodes.Call, AccessTools.Method(typeof(Coverage), nameof(RepairReach2))));
-            RepairReachPatched = true;
+            // Replace higher index first so the lower index stays valid.
+            var patches = new List<(int index, MethodInfo method, bool isRepair)>();
+            if (repairFound == 1) patches.Add((repairAt, AccessTools.Method(typeof(Coverage), nameof(RepairReach2)), true));
+            else Log?.LogWarning("Mecha repair drones keep the game's 120 m limit: the game's drone code changed");
+            if (buildFound == 1) patches.Add((buildAt, AccessTools.Method(typeof(Coverage), nameof(BuildReach2)), false));
+            else Log?.LogWarning("Mecha build drones keep the game's 10000 m limit: the game's drone code changed");
+            patches.Sort((a, b) => b.index.CompareTo(a.index));
+            foreach (var p in patches)
+            {
+                var old = code[p.index];
+                code[p.index] = new CodeInstruction(OpCodes.Ldarg_0).MoveLabelsFrom(old);
+                code.Insert(p.index + 1, new CodeInstruction(OpCodes.Call, p.method));
+                if (p.isRepair) RepairReachPatched = true;
+                else BuildReachPatched = true;
+            }
             return code;
         }
 

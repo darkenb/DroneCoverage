@@ -2,8 +2,8 @@
 
 Adds a **Drone Coverage** line to the upgrade page of the tech tree. Each of its ten stages widens the area the construction and repair drones cover:
 
-- Stages 1-9: +25% of the original range each (the mecha's 80 m becomes 100 m, 120 m ... 260 m).
-- Stage 10: the whole planet.
+- Stages 1-9: +25% of the original range each (the mecha's 80 m becomes 100 m, 120 m ... 260 m; scaled proportionally on gas giants).
+- Stage 10: the whole planet (10,000 m on rocky planets, and at least 50,000 m — scaling automatically with `realRadius` — on gas giants and oversized modded planets).
 
 It applies to the mecha and to battlefield analysis bases. The mecha's range is also its build range, so the build tools reach as far as the drones.
 
