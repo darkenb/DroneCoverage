@@ -1,5 +1,13 @@
 # Changelog
 
+## 1.0.6
+
+- Guarded `Plugin.Update` with `!DSPGame.IsMenuDemo && !GameMain.isLoading` (and cleared `appliedFor` when unloaded) so `ResetResearch = true` is no longer consumed by the main menu demo before loading a save.
+- Protected in-flight BAB repair drones in `ReleaseStuckTargets` (`s.repairerCount > 0`) so duplicate repair drones are not dispatched.
+- Replaced flat `1e-30f` `GetBuildValue` underflow floor with a monotonic distance- and priority-preserving fallback past ~3.2 km.
+- Tightened `NeedsAll` to spherical `sqrMagnitude > 260^2` (covering cube corners) with `areaRadius <= 0` fast-skip plus `bucketMap.Length` and `cellSize` guards, and replaced full-planet hash bucket walks across `SearchRepairTargets`, `SearchAutoReconstructTargets`, `AutoReconstructAllInstantly`, `SearchBuildTargets`, and `PlaceItems` with exact targeted bucket helpers (`BuildReadyBuckets`, `PlaceItemBuckets`, `DestroyedPrebuildBuckets`, `RepairBuckets`), O(1) empty-pool fast paths, early `seen >= liveCount` exit in `ReleaseStuckTargets`, and a per-thread per-tick snapshot cache so multiple BABs on large GalacticScale planets scan `prebuildPool` at most once per tick (fixes severe FPS drop on radius > 260 planets and planet-wide coverage).
+- Made `PrebuildSearchEnter`/`Leave` and `SearchEnter`/`Leave` re-entrant via Harmony `__state`, used unsigned `>> 22` in `PrebuildBuckets`, cached `MechaDroneEnergy` in a `volatile float`, switched polling to `Time.unscaledTime`, and added `OnDestroy()` cleanup.
+
 ## 1.0.5
 
 - Fixed construction drones not reaching across gas giants and very large planets (such as GalacticScale gas giants when placing orbital collectors):

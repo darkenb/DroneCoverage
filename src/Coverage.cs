@@ -10,21 +10,22 @@ using BepInEx.Logging;
 using HarmonyLib;
 using UnityEngine;
 
-[assembly: AssemblyVersion("1.0.5.0")]
-[assembly: AssemblyFileVersion("1.0.5.0")]
-[assembly: AssemblyInformationalVersion("1.0.5")]
+[assembly: AssemblyVersion("1.0.6.0")]
+[assembly: AssemblyFileVersion("1.0.6.0")]
+[assembly: AssemblyInformationalVersion("1.0.6")]
 
 namespace DroneCoverage
 {
-    [BepInPlugin(Guid, "BUG_DroneCoverage", "1.0.5")]
+    [BepInPlugin(Guid, "BUG_DroneCoverage", "1.0.6")]
     public class Plugin : BaseUnityPlugin
     {
         public const string Guid = "bug.dsp.dronecoverage";
         static GameData appliedFor;
         static int appliedPlanetId;
-        static int frame;
+        static float nextTick, nextCfgCheck;
         ConfigEntry<bool> reset;
         DateTime cfgTime;
+        Harmony harmony;
 
         void Awake()
         {
@@ -34,8 +35,18 @@ namespace DroneCoverage
             Coverage.MechaEnergy = Config.Bind("Energy", "MechaDroneEnergy", 1f, new ConfigDescription(
                 "How much of the game's energy cost the mecha's drones pay for flying and repairing: 1 = the game's own cost, 0.5 = half, 0 = free. Battlefield analysis bases are not affected.",
                 new AcceptableValueRange<float>(0f, 1f)));
+            Coverage.SyncEnergyScale();
+            Coverage.MechaEnergy.SettingChanged += (_, __) => Coverage.SyncEnergyScale();
             cfgTime = CfgTime();
-            new Harmony(Guid).PatchAll(typeof(Coverage));
+            harmony = new Harmony(Guid);
+            harmony.PatchAll(typeof(Coverage));
+        }
+
+        void OnDestroy()
+        {
+            harmony?.UnpatchSelf();
+            harmony = null;
+            appliedFor = null;
         }
 
         DateTime CfgTime()
@@ -45,16 +56,27 @@ namespace DroneCoverage
 
         void Update()
         {
-            if (!GameMain.isRunning || GameMain.data == null) return;
+            if (!GameMain.isRunning || GameMain.data == null || DSPGame.IsMenuDemo || GameMain.isLoading)
+            {
+                if (!GameMain.isRunning || GameMain.data == null) appliedFor = null;
+                return;
+            }
             // Every second also catches other mods (Multifunction's build area field) and newly built battle bases.
             // Planet changes apply at once so gas giant coverage updates on arrival and departure.
             int planetId = GameMain.localPlanet?.id ?? 0;
-            if (!Coverage.Dirty && appliedFor == GameMain.data && appliedPlanetId == planetId && ++frame % 60 != 0) return;
-            var t = CfgTime();
-            if (t != cfgTime)  // edited in the mod manager while the game runs
+            float now = Time.unscaledTime;
+            if (!Coverage.Dirty && appliedFor == GameMain.data && appliedPlanetId == planetId && now < nextTick) return;
+            nextTick = now + 1f;
+            if (now >= nextCfgCheck)
             {
-                cfgTime = t;
-                Config.Reload();
+                nextCfgCheck = now + 2f;
+                var t = CfgTime();
+                if (t != cfgTime)  // edited in the mod manager while the game runs
+                {
+                    cfgTime = t;
+                    Config.Reload();
+                    Coverage.SyncEnergyScale();
+                }
             }
             if (reset.Value && GameMain.history != null)
             {
@@ -257,41 +279,100 @@ namespace DroneCoverage
 
         // ---- Searches past the hash's 32 nearest buckets ----
         // The drones find targets through HashSystem, which hands out at most the 32 buckets nearest to the centre.
-        // A wider range would be cut there, so inside the drone searches any range those 32 cannot cover walks every bucket.
+        // A wider range (or a planet larger than the 260 m hash sphere) would be cut there, so inside each drone search
+        // we hand back only the buckets that actually hold a matching target (never walking all buildings/vegetation).
+
+        enum SearchKind : byte { None = 0, BuildReady = 1, PlaceItem = 2, DestroyedPrebuild = 3, Repair = 4 }
 
         [ThreadStatic] static int searching;
-
-        [HarmonyPrefix]
-        [HarmonyPatch(typeof(ConstructionModuleComponent), nameof(ConstructionModuleComponent.SearchBuildTargets))]
-        [HarmonyPatch(typeof(ConstructionModuleComponent), nameof(ConstructionModuleComponent.SearchRepairTargets))]
-        [HarmonyPatch(typeof(ConstructionModuleComponent), nameof(ConstructionModuleComponent.SearchAutoReconstructTargets))]
-        [HarmonyPatch(typeof(ConstructionModuleComponent), nameof(ConstructionModuleComponent.AutoReconstructAllInstantly))]
-        [HarmonyPatch(typeof(ConstructionModuleComponent), "PlaceItems")]
-        static void SearchEnter() => searching++;
-
-        [HarmonyFinalizer]
-        [HarmonyPatch(typeof(ConstructionModuleComponent), nameof(ConstructionModuleComponent.SearchBuildTargets))]
-        [HarmonyPatch(typeof(ConstructionModuleComponent), nameof(ConstructionModuleComponent.SearchRepairTargets))]
-        [HarmonyPatch(typeof(ConstructionModuleComponent), nameof(ConstructionModuleComponent.SearchAutoReconstructTargets))]
-        [HarmonyPatch(typeof(ConstructionModuleComponent), nameof(ConstructionModuleComponent.AutoReconstructAllInstantly))]
-        [HarmonyPatch(typeof(ConstructionModuleComponent), "PlaceItems")]
-        static void SearchLeave() => searching--;
-
-        // The build search and item placement only look for prebuilds. Walking every bucket walks every building, tree and
-        // stone of the planet, and with fast drones the search repeats many times a second: on a large build that cost most
-        // of the frame rate. For them only the buckets that hold a prebuild are walked.
-        [ThreadStatic] static PlanetFactory prebuildSearch;
+        [ThreadStatic] static PlanetFactory searchFactory;
+        [ThreadStatic] static SearchKind searchKind;
+        [ThreadStatic] static PlanetFactory[] factoryStack;
+        [ThreadStatic] static SearchKind[] kindStack;
+        [ThreadStatic] static int searchDepth;
         [ThreadStatic] static bool[] bucketTaken;
 
+        // Per-thread, per-tick snapshot of the active factory's prebuild buckets so dozens of BABs on the same planet
+        // scan prebuildPool at most once per tick instead of repeating the full pool walk per base.
+        [ThreadStatic] static PlanetFactory cacheFactory;
+        [ThreadStatic] static long cacheTick;
+        [ThreadStatic] static int cacheCursor;
+        [ThreadStatic] static int cachePrebuildCount;
+        [ThreadStatic] static int cacheBucketCount;
+        [ThreadStatic] static bool buildCacheDirty;
+        [ThreadStatic] static int[] cachedBuildBuckets, cachedPlaceBuckets, cachedDestroyedBuckets;
+        [ThreadStatic] static int cachedBuildCount, cachedPlaceCount, cachedDestroyedCount;
+
+        static void PushSearch(PlanetFactory factory, SearchKind kind, bool isMecha, out bool state)
+        {
+            if (isMecha) cacheTick = -1L;
+            var fStack = factoryStack;
+            var kStack = kindStack;
+            if (fStack == null)
+            {
+                factoryStack = fStack = new PlanetFactory[4];
+                kindStack = kStack = new SearchKind[4];
+            }
+            else if (searchDepth >= fStack.Length)
+            {
+                Array.Resize(ref fStack, fStack.Length * 2);
+                Array.Resize(ref kStack, kStack.Length * 2);
+                factoryStack = fStack;
+                kindStack = kStack;
+            }
+            fStack[searchDepth] = searchFactory;
+            kStack[searchDepth] = searchKind;
+            searchDepth++;
+            searchFactory = factory;
+            searchKind = kind;
+            searching++;
+            state = true;
+        }
+
+        static void PopSearch(bool state)
+        {
+            if (!state) return;
+            if (searching > 0) searching--;
+            if (searchDepth > 0)
+            {
+                int idx = --searchDepth;
+                searchFactory = factoryStack[idx];
+                searchKind = kindStack[idx];
+                factoryStack[idx] = null;
+                kindStack[idx] = SearchKind.None;
+            }
+            else
+            {
+                searchFactory = null;
+                searchKind = SearchKind.None;
+            }
+        }
+
+        [HarmonyPrefix, HarmonyPatch(typeof(ConstructionModuleComponent), nameof(ConstructionModuleComponent.SearchBuildTargets))]
+        static void BuildSearchEnter(ConstructionModuleComponent __instance, PlanetFactory factory, out bool __state) =>
+            PushSearch(factory, SearchKind.BuildReady, __instance != null && __instance.entityId == 0, out __state);
+
+        [HarmonyPrefix, HarmonyPatch(typeof(ConstructionModuleComponent), "PlaceItems")]
+        static void PlaceSearchEnter(ConstructionModuleComponent __instance, PlanetFactory factory, out bool __state) =>
+            PushSearch(factory, SearchKind.PlaceItem, __instance != null && __instance.entityId == 0, out __state);
+
         [HarmonyPrefix]
-        [HarmonyPatch(typeof(ConstructionModuleComponent), nameof(ConstructionModuleComponent.SearchBuildTargets))]
-        [HarmonyPatch(typeof(ConstructionModuleComponent), "PlaceItems")]
-        static void PrebuildSearchEnter(PlanetFactory factory) => prebuildSearch = factory;
+        [HarmonyPatch(typeof(ConstructionModuleComponent), nameof(ConstructionModuleComponent.SearchAutoReconstructTargets))]
+        [HarmonyPatch(typeof(ConstructionModuleComponent), nameof(ConstructionModuleComponent.AutoReconstructAllInstantly))]
+        static void ReconstructSearchEnter(ConstructionModuleComponent __instance, PlanetFactory factory, out bool __state) =>
+            PushSearch(factory, SearchKind.DestroyedPrebuild, __instance != null && __instance.entityId == 0, out __state);
+
+        [HarmonyPrefix, HarmonyPatch(typeof(ConstructionModuleComponent), nameof(ConstructionModuleComponent.SearchRepairTargets))]
+        static void RepairSearchEnter(ConstructionModuleComponent __instance, PlanetFactory factory, out bool __state) =>
+            PushSearch(factory, SearchKind.Repair, __instance != null && __instance.entityId == 0, out __state);
 
         [HarmonyFinalizer]
         [HarmonyPatch(typeof(ConstructionModuleComponent), nameof(ConstructionModuleComponent.SearchBuildTargets))]
         [HarmonyPatch(typeof(ConstructionModuleComponent), "PlaceItems")]
-        static void PrebuildSearchLeave() => prebuildSearch = null;
+        [HarmonyPatch(typeof(ConstructionModuleComponent), nameof(ConstructionModuleComponent.SearchRepairTargets))]
+        [HarmonyPatch(typeof(ConstructionModuleComponent), nameof(ConstructionModuleComponent.SearchAutoReconstructTargets))]
+        [HarmonyPatch(typeof(ConstructionModuleComponent), nameof(ConstructionModuleComponent.AutoReconstructAllInstantly))]
+        static void SearchLeave(bool __state) => PopSearch(__state);
 
         [HarmonyPrefix, HarmonyPatch(typeof(HashSystem), nameof(HashSystem.GetBucketIdxesInArea), typeof(Vector3), typeof(float))]
         static bool AllBuckets(HashSystem __instance, Vector3 center, float areaRadius)
@@ -301,27 +382,156 @@ namespace DroneCoverage
             int n = HashSystem.bucketCount;
             var active = __instance.activeBuckets;
             if (active == null || active.Length < n) return true;
-            var factory = prebuildSearch;
-            if (factory != null && factory.hashSystemStatic == __instance && factory.prebuildPool != null)
-                __instance.activeBucketsCount = PrebuildBuckets(factory.prebuildPool, factory.prebuildCursor, n, active);
+            var factory = searchFactory;
+            var kind = searchKind;
+            if (factory != null && factory.hashSystemStatic == __instance)
+            {
+                if (kind == SearchKind.Repair)
+                {
+                    var stats = factory.constructionSystem?.constructStats;
+                    var entities = factory.entityPool;
+                    if (stats != null && entities != null)
+                    {
+                        __instance.activeBucketsCount = stats.count <= 0 || stats.buffer == null
+                            ? 0
+                            : RepairBuckets(stats.buffer, stats.cursor, stats.count, entities, n, active);
+                        return false;
+                    }
+                }
+                else if (factory.prebuildPool != null)
+                {
+                    int live = factory.prebuildCount;
+                    if (live <= 0)
+                    {
+                        if (cacheFactory == factory) { cacheFactory = null; cacheTick = -1L; }
+                        __instance.activeBucketsCount = 0;
+                        return false;
+                    }
+                    __instance.activeBucketsCount = CachedPrebuildBuckets(factory, kind, live, n, active);
+                    return false;
+                }
+            }
+            for (int i = 0; i < n; i++) active[i] = i;
+            __instance.activeBucketsCount = n;
+            return false;
+        }
+
+        static bool[] EnsureTaken(int bucketCount)
+        {
+            var taken = bucketTaken;
+            if (taken == null || taken.Length < bucketCount) bucketTaken = taken = new bool[bucketCount];
+            return taken;
+        }
+
+        static int[] EnsureList(ref int[] buf, int bucketCount)
+        {
+            if (buf == null || buf.Length < bucketCount) buf = new int[bucketCount];
+            return buf;
+        }
+
+        static int CachedPrebuildBuckets(PlanetFactory factory, SearchKind kind, int liveCount, int bucketCount, int[] active)
+        {
+            long tick = GameMain.gameTick;
+            int cursor = factory.prebuildCursor;
+            var pool = factory.prebuildPool;
+            if (cacheFactory != factory || cacheTick != tick || cacheCursor != cursor || cachePrebuildCount != liveCount || cacheBucketCount != bucketCount)
+            {
+                var buildBuf = EnsureList(ref cachedBuildBuckets, bucketCount);
+                var placeBuf = EnsureList(ref cachedPlaceBuckets, bucketCount);
+                var destBuf = EnsureList(ref cachedDestroyedBuckets, bucketCount);
+                ClassifyPrebuildBuckets(pool, cursor, liveCount, bucketCount, buildBuf, out cachedBuildCount, placeBuf, out cachedPlaceCount, destBuf, out cachedDestroyedCount);
+                cacheFactory = factory;
+                cacheTick = tick;
+                cacheCursor = cursor;
+                cachePrebuildCount = liveCount;
+                cacheBucketCount = bucketCount;
+                buildCacheDirty = false;
+            }
+            else if (kind == SearchKind.BuildReady && buildCacheDirty)
+            {
+                var buildBuf = EnsureList(ref cachedBuildBuckets, bucketCount);
+                cachedBuildCount = BuildReadyBuckets(pool, cursor, liveCount, bucketCount, buildBuf);
+                buildCacheDirty = false;
+            }
+
+            int[] src;
+            int count;
+            if (kind == SearchKind.BuildReady)
+            {
+                src = cachedBuildBuckets;
+                count = cachedBuildCount;
+            }
+            else if (kind == SearchKind.PlaceItem)
+            {
+                src = cachedPlaceBuckets;
+                count = cachedPlaceCount;
+                // Placing an item on a prebuild can drop its itemRequired to 0 within the same tick, making it build-ready.
+                if (count > 0) buildCacheDirty = true;
+            }
             else
             {
-                for (int i = 0; i < n; i++) active[i] = i;
-                __instance.activeBucketsCount = n;
+                src = cachedDestroyedBuckets;
+                count = cachedDestroyedCount;
+                // ReconstructTargetFinally clears isDestroyed and may change itemRequired within the same tick.
+                if (count > 0) cacheTick = -1L;
             }
-            return false;
+            if (count > 0) Array.Copy(src, 0, active, 0, count);
+            return count;
+        }
+
+        static void ClassifyPrebuildBuckets(PrebuildData[] pool, int cursor, int liveCount, int bucketCount,
+            int[] buildOut, out int buildCount, int[] placeOut, out int placeCount, int[] destroyedOut, out int destroyedCount)
+        {
+            buildCount = placeCount = destroyedCount = 0;
+            if (pool == null || liveCount <= 0 || bucketCount <= 0 || cursor <= 1) return;
+            var taken = EnsureTaken(bucketCount * 3);
+            int placeOff = bucketCount, destOff = bucketCount * 2;
+            int limit = Math.Min(cursor, pool.Length);
+            int seen = 0;
+            for (int i = 1; i < limit; i++)
+            {
+                ref PrebuildData p = ref pool[i];
+                if (p.id != i) continue;
+                int b = (int)((uint)p.hashAddress >> 22);
+                if (b >= 0 && b < bucketCount)
+                {
+                    if (p.itemRequired <= 0 && !p.builderLaunched && !taken[b])
+                    {
+                        taken[b] = true;
+                        buildOut[buildCount++] = b;
+                    }
+                    if (p.isDestroyed)
+                    {
+                        if (!taken[destOff + b])
+                        {
+                            taken[destOff + b] = true;
+                            destroyedOut[destroyedCount++] = b;
+                        }
+                    }
+                    else if (p.itemRequired != 0 && !taken[placeOff + b])
+                    {
+                        taken[placeOff + b] = true;
+                        placeOut[placeCount++] = b;
+                    }
+                }
+                if (++seen >= liveCount) break;
+            }
+            for (int k = 0; k < buildCount; k++) taken[buildOut[k]] = false;
+            for (int k = 0; k < placeCount; k++) taken[placeOff + placeOut[k]] = false;
+            for (int k = 0; k < destroyedCount; k++) taken[destOff + destroyedOut[k]] = false;
         }
 
         /// <summary>Each bucket that holds a live prebuild, once (the bucket is the top bits of its hash address)</summary>
         public static int PrebuildBuckets(PrebuildData[] pool, int cursor, int bucketCount, int[] active)
         {
-            var taken = bucketTaken;
-            if (taken == null || taken.Length < bucketCount) bucketTaken = taken = new bool[bucketCount];
+            if (pool == null || bucketCount <= 0 || cursor <= 1) return 0;
+            var taken = EnsureTaken(bucketCount);
+            int limit = Math.Min(cursor, pool.Length);
             int count = 0;
-            for (int i = 1; i < cursor && i < pool.Length; i++)
+            for (int i = 1; i < limit; i++)
             {
                 if (pool[i].id != i) continue;
-                int b = pool[i].hashAddress >> 22;
+                int b = (int)((uint)pool[i].hashAddress >> 22);
                 if (b < 0 || b >= bucketCount || taken[b]) continue;
                 taken[b] = true;
                 active[count++] = b;
@@ -330,18 +540,127 @@ namespace DroneCoverage
             return count;
         }
 
+        /// <summary>Each bucket holding a live prebuild ready for a construction drone (itemRequired &lt;= 0 and not yet launched).</summary>
+        public static int BuildReadyBuckets(PrebuildData[] pool, int cursor, int liveCount, int bucketCount, int[] active)
+        {
+            if (pool == null || liveCount <= 0 || bucketCount <= 0 || cursor <= 1) return 0;
+            var taken = EnsureTaken(bucketCount);
+            int limit = Math.Min(cursor, pool.Length);
+            int count = 0, seen = 0;
+            for (int i = 1; i < limit; i++)
+            {
+                ref PrebuildData p = ref pool[i];
+                if (p.id != i) continue;
+                if (p.itemRequired <= 0 && !p.builderLaunched)
+                {
+                    int b = (int)((uint)p.hashAddress >> 22);
+                    if (b >= 0 && b < bucketCount && !taken[b])
+                    {
+                        taken[b] = true;
+                        active[count++] = b;
+                    }
+                }
+                if (++seen >= liveCount) break;
+            }
+            for (int k = 0; k < count; k++) taken[active[k]] = false;
+            return count;
+        }
+
+        /// <summary>Each bucket holding a non-destroyed live prebuild still waiting for items.</summary>
+        public static int PlaceItemBuckets(PrebuildData[] pool, int cursor, int liveCount, int bucketCount, int[] active)
+        {
+            if (pool == null || liveCount <= 0 || bucketCount <= 0 || cursor <= 1) return 0;
+            var taken = EnsureTaken(bucketCount);
+            int limit = Math.Min(cursor, pool.Length);
+            int count = 0, seen = 0;
+            for (int i = 1; i < limit; i++)
+            {
+                ref PrebuildData p = ref pool[i];
+                if (p.id != i) continue;
+                if (!p.isDestroyed && p.itemRequired != 0)
+                {
+                    int b = (int)((uint)p.hashAddress >> 22);
+                    if (b >= 0 && b < bucketCount && !taken[b])
+                    {
+                        taken[b] = true;
+                        active[count++] = b;
+                    }
+                }
+                if (++seen >= liveCount) break;
+            }
+            for (int k = 0; k < count; k++) taken[active[k]] = false;
+            return count;
+        }
+
+        /// <summary>Each bucket holding a destroyed prebuild awaiting auto-reconstruction.</summary>
+        public static int DestroyedPrebuildBuckets(PrebuildData[] pool, int cursor, int liveCount, int bucketCount, int[] active)
+        {
+            if (pool == null || liveCount <= 0 || bucketCount <= 0 || cursor <= 1) return 0;
+            var taken = EnsureTaken(bucketCount);
+            int limit = Math.Min(cursor, pool.Length);
+            int count = 0, seen = 0;
+            for (int i = 1; i < limit; i++)
+            {
+                ref PrebuildData p = ref pool[i];
+                if (p.id != i) continue;
+                if (p.isDestroyed)
+                {
+                    int b = (int)((uint)p.hashAddress >> 22);
+                    if (b >= 0 && b < bucketCount && !taken[b])
+                    {
+                        taken[b] = true;
+                        active[count++] = b;
+                    }
+                }
+                if (++seen >= liveCount) break;
+            }
+            for (int k = 0; k < count; k++) taken[active[k]] = false;
+            return count;
+        }
+
+        /// <summary>Each bucket holding a damaged entity tracked in constructionSystem.constructStats.</summary>
+        public static int RepairBuckets(ConstructStat[] stats, int cursor, int liveCount, EntityData[] entities, int bucketCount, int[] active)
+        {
+            if (stats == null || entities == null || liveCount <= 0 || bucketCount <= 0 || cursor <= 1) return 0;
+            var taken = EnsureTaken(bucketCount);
+            int limit = Math.Min(cursor, stats.Length);
+            int count = 0, seen = 0;
+            for (int k = 1; k < limit; k++)
+            {
+                ref ConstructStat s = ref stats[k];
+                if (s.id != k) continue;
+                int eid = s.entityId;
+                if (eid > 0 && eid < entities.Length && entities[eid].id == eid)
+                {
+                    int b = (int)((uint)entities[eid].hashAddress >> 22);
+                    if (b >= 0 && b < bucketCount && !taken[b])
+                    {
+                        taken[b] = true;
+                        active[count++] = b;
+                    }
+                }
+                if (++seen >= liveCount) break;
+            }
+            for (int k = 0; k < count; k++) taken[active[k]] = false;
+            return count;
+        }
+
         // Same cell lookup as the game; the 32 cells are sorted by distance, so if the last is still in range more may be.
-        // HashSystem.bucketMap only covers [-270, 270]^3 (vanilla rocky R = 200 m): on gas giants and large planets,
-        // coordinates clamp to the box face so cell.dist is invalid and all active prebuild/object buckets must be walked.
+        // HashSystem.bucketMap only covers the vanilla R = 200 m sphere inside [-270, 270]^3: on gas giants and large planets,
+        // distances to R = 200 buckets are invalid (or clamp to the box face), so targeted active buckets are used instead.
         public static bool NeedsAll(Vector3 center, float areaRadius)
         {
-            if (Math.Abs(center.x) > 260f || Math.Abs(center.y) > 260f || Math.Abs(center.z) > 260f) return true;
+            if (areaRadius <= 0f) return false;
+            if (center.sqrMagnitude > 260f * 260f) return true;
+            var map = HashSystem.bucketMap;
+            if (map == null) return true;
             float size = HashSystem.cellSize;
+            if (size <= 0f) return true;
             int x = Mathf.Clamp((int)((center.x + 270f) / size), 0, 99);
             int y = Mathf.Clamp((int)((center.y + 270f) / size), 0, 99);
             int z = Mathf.Clamp((int)((center.z + 270f) / size), 0, 99);
             int cell = (z * 10000 + y * 100 + x) << 5;
-            return HashSystem.bucketMap[cell + 31].dist <= areaRadius;
+            return cell + 31 >= map.Length || map[cell + 31].dist <= areaRadius;
         }
 
         // ---- Targets held by bases that cannot launch ----
@@ -379,26 +698,40 @@ namespace DroneCoverage
             if (factory == null) return;
             // Walks every prebuild and building of the planet: twice a second is enough for a hold that otherwise lasts minutes.
             if ((GameMain.gameTick + factory.index) % 30 != 0) return;
-            if (factory.prebuildCount > 0)
+            int prebuildCount = factory.prebuildCount;
+            if (prebuildCount > 0)
             {
                 var pool = factory.prebuildPool;
-                for (int i = 1; i < factory.prebuildCursor; i++)
+                int limit = Math.Min(factory.prebuildCursor, pool.Length);
+                int seen = 0;
+                for (int i = 1; i < limit; i++)
                 {
                     ref PrebuildData p = ref pool[i];
-                    if (p.id != i || p.builderModuleId <= 0 || p.builderLaunched || p.itemRequired != 0) continue;
-                    if (CanLaunch(__instance, p.builderModuleId, true)) continue;
-                    p.builderModuleId = 0;
-                    p.builderValue = 0f;
+                    if (p.id != i) continue;
+                    seen++;
+                    if (p.builderModuleId > 0 && !p.builderLaunched && p.itemRequired == 0 && !CanLaunch(__instance, p.builderModuleId, true))
+                    {
+                        p.builderModuleId = 0;
+                        p.builderValue = 0f;
+                    }
+                    if (seen >= prebuildCount) break;
                 }
             }
             var stats = __instance.constructStats;
-            if (stats?.buffer == null) return;
-            for (int k = 1; k < stats.cursor; k++)
+            if (stats?.buffer == null || stats.count <= 0) return;
+            int statLimit = Math.Min(stats.cursor, stats.buffer.Length);
+            int seenStats = 0;
+            for (int k = 1; k < statLimit; k++)
             {
                 ref ConstructStat s = ref stats.buffer[k];
-                if (s.id != k || s.repairerModuleId <= 0 || CanLaunch(__instance, s.repairerModuleId, false)) continue;
-                s.repairerModuleId = 0;
-                s.repairerValue = 0f;
+                if (s.id != k) continue;
+                seenStats++;
+                if (s.repairerModuleId > 0 && s.repairerCount <= 0 && !CanLaunch(__instance, s.repairerModuleId, false))
+                {
+                    s.repairerModuleId = 0;
+                    s.repairerValue = 0f;
+                }
+                if (seenStats >= stats.count) break;
             }
         }
 
@@ -425,8 +758,19 @@ namespace DroneCoverage
 
         public static float PositiveBuildValue(float value) => value > 0f ? value : 1e-30f;
 
+        // Monotonic fallback when Pow(0.99999f, dist2) underflows past ~3224 m, preserving priority and nearest-first ordering.
+        public static float PositiveBuildValue(float value, int dronePriority, float dist2)
+        {
+            if (value > 0f) return value;
+            float weight = dronePriority == 1 ? 20f : dronePriority == 2 ? 0.1f : 1f;
+            float d = dist2 > 0f && !float.IsNaN(dist2) && !float.IsInfinity(dist2) ? dist2 : 0f;
+            float v = weight * (1e-28f / (1f + d * 1e-8f));
+            return v > 1e-36f ? v : 1e-36f;
+        }
+
         [HarmonyPostfix, HarmonyPatch(typeof(ConstructionModuleComponent), nameof(ConstructionModuleComponent.GetBuildValue))]
-        static void BuildValueFloor(ref float __result) => __result = PositiveBuildValue(__result);
+        static void BuildValueFloor(int dronePriority, float dist2, ref float __result) =>
+            __result = PositiveBuildValue(__result, dronePriority, dist2);
 
         [HarmonyTranspiler, HarmonyPatch(typeof(ConstructionSystem), "UpdateDrones")]
         static IEnumerable<CodeInstruction> MechaRepairReach(IEnumerable<CodeInstruction> instructions)
@@ -463,8 +807,12 @@ namespace DroneCoverage
         // ---- Mecha drone energy ----
 
         internal static ConfigEntry<float> MechaEnergy;
+        static volatile float cachedEnergyScale = 1f;
 
-        public static double EnergyScale => MechaEnergy == null ? 1.0 : Mathf.Clamp01(MechaEnergy.Value);
+        internal static void SyncEnergyScale() =>
+            cachedEnergyScale = MechaEnergy == null ? 1f : Mathf.Clamp01(MechaEnergy.Value);
+
+        public static double EnergyScale => MechaEnergy == null ? 1.0 : cachedEnergyScale;
 
         [HarmonyPrefix]
         [HarmonyPatch(typeof(DroneComponent), nameof(DroneComponent.InternalUpdate),
