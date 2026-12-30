@@ -13,6 +13,10 @@ The line opens with the first construction drone upgrade. Costs grow like the ga
 
 Set `ResetResearch` (section `Reset` in `bug.dsp.dronecoverage.cfg`, editable in the mod manager) to `true`. Within a second the running game, or the next one loaded, goes back to stage 0: the upgrades can be researched again and the ranges return to the original. Spent cubes are not refunded. The setting turns itself back off.
 
+## Language
+
+`Language` (section `General`) sets the language of the upgrades' names and descriptions: `English` (default), `Chinese` or `Turkish`.
+
 ## Mecha drone energy
 
 `MechaDroneEnergy` (section `Energy`) sets how much of the game's energy cost the mecha's drones pay for flying and repairing: 1 is the game's own cost, 0.5 half, 0 free. With a planet-wide range the drones fly much farther, so they use more of the mecha's energy. Battlefield analysis bases are not affected. The setting takes effect within a second, also while the game runs.

@@ -1,5 +1,10 @@
 # Changelog
 
+## 1.0.7
+
+- Fixed an "Index was outside the bounds of the array" error in `ConstructionModuleComponent.InsertBuildTarget` when pasting a large blueprint while the drones' task count was above the game's maximum of 4, for example after a mod applied a drone upgrade twice.
+- The upgrades' names and descriptions can be shown in another language: English (default), Chinese or Turkish, with `Language` in the config file.
+
 ## 1.0.6
 
 - Guarded `Plugin.Update` with `!DSPGame.IsMenuDemo && !GameMain.isLoading` (and cleared `appliedFor` when unloaded) so `ResetResearch = true` is no longer consumed by the main menu demo before loading a save.

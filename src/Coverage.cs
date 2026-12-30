@@ -10,13 +10,13 @@ using BepInEx.Logging;
 using HarmonyLib;
 using UnityEngine;
 
-[assembly: AssemblyVersion("1.0.6.0")]
-[assembly: AssemblyFileVersion("1.0.6.0")]
-[assembly: AssemblyInformationalVersion("1.0.6")]
+[assembly: AssemblyVersion("1.0.7.0")]
+[assembly: AssemblyFileVersion("1.0.7.0")]
+[assembly: AssemblyInformationalVersion("1.0.7")]
 
 namespace DroneCoverage
 {
-    [BepInPlugin(Guid, "BUG_DroneCoverage", "1.0.6")]
+    [BepInPlugin(Guid, "BUG_DroneCoverage", "1.0.7")]
     public class Plugin : BaseUnityPlugin
     {
         public const string Guid = "bug.dsp.dronecoverage";
@@ -30,6 +30,9 @@ namespace DroneCoverage
         void Awake()
         {
             Coverage.Log = Logger;
+            var language = Config.Bind("General", "Language", Language.English, "Language of the upgrades' texts: English, Chinese or Turkish.");
+            Lang.Current = language.Value;
+            language.SettingChanged += (_, __) => { Lang.Current = language.Value; Coverage.Retitle(); };
             reset = Config.Bind("Reset", "ResetResearch", false,
                 "Set to true to reset the Drone Coverage upgrades of the running (or next loaded) game to stage 0, so they can be researched again. Spent cubes are not refunded. Turns itself back off.");
             Coverage.MechaEnergy = Config.Bind("Energy", "MechaDroneEnergy", 1f, new ConfigDescription(
@@ -772,6 +775,11 @@ namespace DroneCoverage
         static void BuildValueFloor(int dronePriority, float dist2, ref float __result) =>
             __result = PositiveBuildValue(__result, dronePriority, dist2);
 
+        // The target list has room for 4 tasks per drone, all the game's own upgrades give. When something applies an upgrade
+        // twice there are more: tasks land in the next drone's room, and a large blueprint runs past the end of the list.
+        [HarmonyPrefix, HarmonyPatch(typeof(ConstructionModuleComponent), nameof(ConstructionModuleComponent.InsertBuildTarget))]
+        static void TaskLimit(ref int movement) => movement = Math.Min(movement, 4);
+
         [HarmonyTranspiler, HarmonyPatch(typeof(ConstructionSystem), "UpdateDrones")]
         static IEnumerable<CodeInstruction> MechaRepairReach(IEnumerable<CodeInstruction> instructions)
         {
@@ -902,7 +910,20 @@ namespace DroneCoverage
             foreach (var p in tiers) p.Preload();
             foreach (var p in tiers) { p.Preload2(); Traverse.Create(p).Field("_iconSprite").SetValue(sprite); }
             Tiers = tiers;
+            Retitle();
             Log?.LogInfo("Added " + tiers.Length + " drone coverage upgrade techs (ids " + tiers[0].ID + "-" + tiers[tiers.Length - 1].ID + ")" + (sprite == null ? ", icon missing" : ""));
+        }
+
+        // Name, Desc and Conclusion keep the English texts; the game shows these.
+        public static void Retitle()
+        {
+            if (Tiers == null) return;
+            foreach (var p in Tiers)
+            {
+                p.name = Lang.T(p.Name);
+                p.description = Lang.T(p.Desc);
+                p.conclusion = Lang.T(p.Conclusion);
+            }
         }
 
         // The upgrade that raises the mecha's construction drone count (unlock function 1), so the line opens with drones.
